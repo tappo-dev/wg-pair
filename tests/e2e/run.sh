@@ -8,7 +8,11 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$HERE/../../install.sh"
 for d in ubuntu debian rocky; do
-    docker build -q -t "wgp-$d" -f "$HERE/Dockerfile.$d" "$HERE" >/dev/null || exit 1
+    if ! out="$(docker build --progress=plain -t "wgp-$d" -f "$HERE/Dockerfile.$d" "$HERE" 2>&1)"; then
+        printf '%s
+' "$out" | tail -40
+        exit 1
+    fi
 done
 NET=wgp-e2e-net
 fail=0
