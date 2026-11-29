@@ -12,7 +12,7 @@ for d in ubuntu debian rocky; do
 done
 NET=wgp-e2e-net
 fail=0
-check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+check() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; return 1; fi; }
 
 cleanup() {
     docker rm -f wgp-srv wgp-deb wgp-rocky >/dev/null 2>&1
@@ -46,7 +46,8 @@ check 'endpoint printed one-line join command' '[[ -n "$cmd" && -n "$token" ]]'
 echo '--- debian join via printed one-liner (downloads script from endpoint)'
 X wgp-deb bash -c "$cmd"; check 'debian join exit 0' '[[ $? -eq 0 ]]'
 echo '--- rocky join'
-X wgp-rocky bash -c "$cmd"; check 'rocky join exit 0' '[[ $? -eq 0 ]]'
+X wgp-rocky bash -c "$cmd"; check 'rocky join exit 0' '[[ $? -eq 0 ]]' ||
+    X wgp-rocky bash -c 'journalctl -u "wg-quick@*" --no-pager -o cat | tail -30; uname -r; lsmod | grep -i wireguard'
 
 socks="$(X wgp-deb bash -c "sed -n 's/^# wg-pair socks: //p' /etc/wireguard/wgp-*.conf")"
 echo "socks=$socks"
