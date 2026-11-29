@@ -1,3 +1,3 @@
 FROM rockylinux:9
-RUN dnf install -y -q systemd >/dev/null
+RUN dnf install -y -q systemd
 CMD ["/usr/sbin/init"]
