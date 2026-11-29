@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.test-tmp/
+runtime/
+secrets/
+*.key
+*.pem
+*.crt
+*.env
+.env
+.env.*
+!.env.example
