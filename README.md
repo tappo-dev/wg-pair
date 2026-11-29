@@ -492,6 +492,10 @@ sudo bash tests/e2e/run.sh                 # Docker 端到端测试：Ubuntu end
 - 运维：关闭配对后服务保持、WG 重启后自动恢复、`wg-pair set` 改密码和改端口后客户端自动跟随、检查任务；
 - 清理：删除节点、卸载。
 
+## 社区
+
+欢迎加入 [LINUX DO](https://linux.do) 社区，一个「新的理想型社区」。
+
 ## 许可证
 
 [MIT](LICENSE)
