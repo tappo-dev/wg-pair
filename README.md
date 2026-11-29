@@ -1,3 +1,7 @@
+
+https://github.com/user-attachments/assets/5a8b47f7-7ed3-42b7-b5ce-293e8ab28263
+
+
 # wg-pair
 
 **用一条命令把几台 Linux 服务器连成一个私有内网，并让其中一台作为其他服务器的“出口代理”。**
