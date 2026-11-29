@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The runner's AppArmor wg-quick profile also confines wg-quick inside the privileged
+      # containers and denies Rocky's /usr/sbin/ip. Real servers are unaffected.
+      - run: echo -n wg-quick | sudo tee /sys/kernel/security/apparmor/.remove >/dev/null || true
       - run: sudo bash tests/e2e/run.sh
       - if: failure()
         run: sudo dmesg | grep -iE 'apparmor|denied|audit' | tail -40 || true

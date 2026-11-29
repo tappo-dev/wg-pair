@@ -47,10 +47,7 @@ echo '--- debian join via printed one-liner (downloads script from endpoint)'
 X wgp-deb bash -c "$cmd"; check 'debian join exit 0' '[[ $? -eq 0 ]]'
 echo '--- rocky join'
 X wgp-rocky bash -c "$cmd"; check 'rocky join exit 0' '[[ $? -eq 0 ]]' ||
-    X wgp-rocky bash -c 'journalctl -u "wg-quick@*" --no-pager -o cat | tail -30; uname -r
-        ls -l /usr/sbin/ip; getfattr -d -m - /usr/sbin/ip 2>&1; ip -V
-        systemd-run --wait --pipe /usr/sbin/ip -V; systemd-run --wait --pipe cat /proc/self/attr/current
-        systemctl cat wg-quick@.service'
+    X wgp-rocky bash -c 'journalctl -u "wg-quick@*" --no-pager -o cat | tail -30'
 
 socks="$(X wgp-deb bash -c "sed -n 's/^# wg-pair socks: //p' /etc/wireguard/wgp-*.conf")"
 echo "socks=$socks"
