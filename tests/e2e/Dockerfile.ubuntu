@@ -1,3 +1,9 @@
 FROM ubuntu:22.04
-RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends systemd systemd-sysv
+# HTTPS sources: archive.ubuntu.com port 80 is unreachable from some networks (and CI at times).
+# The image has no CA certificates yet; apt still verifies the GPG signature of every package.
+RUN sed -i 's#http://#https://#g' /etc/apt/sources.list \
+    && apt-get -q -o Acquire::https::Verify-Peer=false update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+        -o Acquire::https::Verify-Peer=false ca-certificates \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends systemd systemd-sysv
 CMD ["/sbin/init"]
