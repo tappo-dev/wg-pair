@@ -3,7 +3,7 @@
 # One-command WireGuard pairing with a WireGuard-only SOCKS5 + HTTP proxy.
 set -Eeuo pipefail
 
-VERSION='0.2.0'
+VERSION='0.2.1'
 OWNER_MARKER='# wg-pair managed-entrypoint: v1'
 CONF_MARKER='# wg-pair managed'
 
@@ -87,6 +87,9 @@ sanitize_name() {
     printf '%s' "${n:-node}"
 }
 
+# The hostname binary is optional on minimal images; the kernel always knows the name.
+host_name() { local n; n="$(cat /proc/sys/kernel/hostname 2>/dev/null)"; printf '%s' "${n%%.*}"; }
+
 require_root() {
     [[ "$(uname -s)" = Linux ]] || die '仅支持 Linux。'
     [[ "$EUID" -eq 0 ]] || die '需要 root 权限，请使用 root 或 sudo 执行。'
@@ -117,6 +120,19 @@ pkg_name() {
         curl:*) printf 'curl' ;;
         ip:dnf | ip:yum) printf 'iproute' ;;
         ip:*) printf 'iproute2' ;;
+        pgrep:dnf | pgrep:yum | pgrep:pacman) printf 'procps-ng' ;;
+        pgrep:*) printf 'procps' ;;
+        modprobe:*) printf 'kmod' ;;
+        certs:*) printf 'ca-certificates' ;;
+    esac
+}
+
+# Minimal images (cloud "lite" templates, containers) often lack these. Without kmod the
+# kernel cannot autoload the wireguard module; without CA certificates curl cannot use HTTPS.
+dep_ok() {
+    case "$1" in
+        certs) [[ -s /etc/ssl/certs/ca-certificates.crt || -s /etc/pki/tls/certs/ca-bundle.crt || -s /etc/ssl/ca-bundle.pem ]] ;;
+        *) have "$1" ;;
     esac
 }
 
@@ -128,24 +144,146 @@ enable_epel() {
         "$pm" install -y -q "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$major.noarch.rpm"
 }
 
+# apt/dpkg already running: usually unattended-upgrades on a freshly booted cloud VM.
+# unattended-upgrade-shutdown idles forever on Ubuntu and holds no lock, so it is skipped.
+apt_busy() {
+    local f cmd
+    for f in /proc/[0-9]*/cmdline; do
+        cmd="$(tr '\0' ' ' <"$f" 2>/dev/null)" || continue
+        [[ "$cmd" != *unattended-upgrade-shutdown* ]] || continue
+        [[ "$cmd" =~ (^|/)(apt|apt-get|dpkg|aptd|packagekitd|unattended-upgrade)( |$) ]] && return 0
+    done
+    return 1
+}
+
+wait_apt() {
+    local i
+    for ((i = 0; i < 60; i++)); do
+        apt_busy || return 0
+        ((i)) || step '系统正在运行其他 apt/dpkg 任务（新机器开机后的自动更新很常见），等待它结束，最多 10 分钟…'
+        sleep 10
+    done
+    die '等待其他 apt/dpkg 任务超过 10 分钟。请稍后重试，或用 ps -ef | grep -E "apt|dpkg" 查看是什么在运行。'
+}
+
+# Show what apt is doing so a slow mirror never looks like a hang; "errors" also shows failures.
+apt_progress() {
+    awk -v errors="${1:-}" '
+        /^(Get:|Setting up )/ || (errors && /^(E:|W:|Err:)/) { print "    " substr($0, 1, 160); fflush() }'
+}
+
+# Reachability must be proven with a real response: some networks (transparent proxies,
+# fake-IP DNS) accept every TCP connection and only fail once data is sent.
+http_probe() {
+    timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1" || exit 1
+        printf "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n" "$0" >&3
+        IFS= read -r -t 5 line <&3 && [[ "$line" == HTTP/* ]]' "$1" "$2" 2>/dev/null
+}
+
+https_probe() {
+    if have curl; then
+        # Any HTTP status proves the mirror answers; -k because CA certificates may be missing.
+        curl -sk -o /dev/null --max-time 6 "https://$1:$2/"
+    elif have python3; then
+        timeout 8 python3 -c 'import socket, ssl, sys
+c = ssl.create_default_context(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE
+c.wrap_socket(socket.create_connection((sys.argv[1], int(sys.argv[2])), 6), server_hostname=sys.argv[1]).close()' "$1" "$2" 2>/dev/null
+    else
+        timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" 2>/dev/null
+    fi
+}
+
+source_ok() { if [[ "$1" = https ]]; then https_probe "$2" "$3"; else http_probe "$2" "$3"; fi; }
+
+# "scheme host port" of every configured apt source (one-line and deb822 formats).
+apt_sources() {
+    cat /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null |
+        grep -v '^[[:space:]]*#' | grep -oE 'https?://[^/[:space:]]+' | sort -u |
+        awk -F'://' '{
+            h = $2; sub(/^[^@]*@/, "", h); p = ($1 == "https") ? 443 : 80
+            if (h ~ /:[0-9]+$/) { p = h; sub(/.*:/, "", p); sub(/:[0-9]+$/, "", h) }
+            print $1, h, p
+        }'
+}
+
+apt_uses_proxy() {
+    [[ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]] && return 0
+    apt-config dump 2>/dev/null | awk 'tolower($1) ~ /::proxy/ && $2 !~ /^"(DIRECT|false)?";$/ { f = 1 } END { exit !f }'
+}
+
+# Fail fast with a clear reason instead of letting apt-get update hang on a blocked mirror.
+check_apt_sources() {
+    local scheme host port https_ok=1
+    local -a bad=()
+    apt_uses_proxy && return 0
+    step '检查系统软件源能否访问'
+    while read -r scheme host port; do
+        [[ -n "$host" ]] || continue
+        source_ok "$scheme" "$host" "$port" && continue
+        bad+=("$scheme://$host:$port")
+        if [[ "$scheme" = https ]] || ! https_probe "$host" 443; then https_ok=0; fi
+    done < <(apt_sources)
+    ((${#bad[@]})) || return 0
+    say ''
+    say "无法访问系统软件源：${bad[*]}（几秒内没有响应）。"
+    if ((https_ok)); then
+        say '这些软件源的 HTTPS 是通的，只是 HTTP（80 端口）不通。可以把软件源换成 HTTPS 后重新执行：'
+        say ''
+        say "  sed -i 's#http://#https://#g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null"
+        if ! dep_ok certs; then
+            # apt still checks the GPG signature of every index and package.
+            say '  apt-get -o Acquire::https::Verify-Peer=false update'
+            say '  apt-get -o Acquire::https::Verify-Peer=false install -y ca-certificates'
+        fi
+        say ''
+        say '想改回 HTTP 的话，把上面 sed 命令里的 http:// 和 https:// 对调即可。'
+    else
+        say '请检查本机的网络、DNS 和防火墙，或者把软件源换成本机能访问的镜像。'
+    fi
+    return 1
+}
+
+apt_install() {
+    local -a opts=(-o DPkg::Lock::Timeout=600 -o Acquire::Retries=3
+        -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+    # A VPS with broken IPv6 makes apt stall on every mirror; prefer IPv4 when it exists.
+    # /proc is used because iproute2 itself may be one of the packages being installed.
+    if awk '$2 == "00000000" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null; then
+        opts+=(-o Acquire::ForceIPv4=true)
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    wait_apt
+    # Finish an install that an earlier run (Ctrl+C, SSH drop, timeout) left half done.
+    dpkg --configure -a >/dev/null 2>&1 || true
+    # A few seconds per source, so a blocked mirror fails now instead of hanging apt.
+    check_apt_sources || die '依赖安装失败：系统软件源不可用（原因见上方）。'
+    # Cloud images usually ship package indexes: try them first and skip the slow update.
+    if compgen -G '/var/lib/apt/lists/*_Packages*' >/dev/null &&
+        apt-get "${opts[@]}" -q install -y --no-install-recommends "$@" 2>&1 | apt_progress; then
+        return 0
+    fi
+    step '更新软件源（apt-get update，最多 2 分钟）'
+    if ! timeout 120 apt-get "${opts[@]}" -q update 2>&1 | apt_progress errors; then
+        die '更新软件源失败或超过 2 分钟（原因见上方）。可以先手动执行 apt-get update 排查。'
+    fi
+    step "下载并安装：$*"
+    apt-get "${opts[@]}" -q install -y --no-install-recommends "$@" 2>&1 | apt_progress errors
+}
+
 install_deps() {
     local pm='' cmd missing=() pkgs=()
     for pm in apt-get dnf yum zypper pacman; do have "$pm" && break; pm=''; done
-    for cmd in wg python3 curl ip ss; do have "$cmd" || missing+=("$cmd"); done
+    for cmd in wg python3 curl ip ss pgrep sysctl modprobe certs; do dep_ok "$cmd" || missing+=("$cmd"); done
     if ((${#missing[@]})); then
-        [[ -n "$pm" ]] || die "缺少 ${missing[*]}，且未识别包管理器，请手动安装 wireguard-tools python3 curl iproute2。"
+        [[ -n "$pm" ]] || die "缺少 ${missing[*]}，且未识别包管理器，请手动安装 wireguard-tools python3 curl iproute2 procps kmod ca-certificates。"
         for cmd in "${missing[@]}"; do
-            [[ "$cmd" = ss ]] && cmd=ip
+            case "$cmd" in ss) cmd=ip ;; sysctl) cmd=pgrep ;; esac
             local p; p="$(pkg_name "$cmd" "$pm")"
             [[ " ${pkgs[*]} " = *" $p "* ]] || pkgs+=("$p")
         done
-        step "安装依赖：${pkgs[*]}"
+        step "安装依赖：${pkgs[*]}（视网络情况需要 1～5 分钟，请不要中断）"
         case "$pm" in
-            apt-get)
-                export DEBIAN_FRONTEND=noninteractive
-                apt-get update -qq
-                apt-get install -y -qq --no-install-recommends "${pkgs[@]}" >/dev/null
-                ;;
+            apt-get) apt_install "${pkgs[@]}" || die '依赖安装失败，请查看上面 apt 的输出。' ;;
             dnf | yum)
                 if ! "$pm" install -y -q "${pkgs[@]}"; then
                     is_el || die '依赖安装失败。'
@@ -157,7 +295,7 @@ install_deps() {
             pacman) pacman -Sy --noconfirm --needed "${pkgs[@]}" >/dev/null ;;
         esac
         for cmd in "${missing[@]}"; do
-            have "$cmd" || die "依赖 $cmd 安装失败；Debian 10 等旧系统请先启用 backports 或升级系统。"
+            dep_ok "$cmd" || die "依赖 $cmd 安装失败；Debian 10 等旧系统请先启用 backports 或升级系统。"
         done
     fi
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' || die '需要 Python 3.6 或更高版本。'
@@ -360,7 +498,7 @@ init_server() {
     [[ ! -e "$conf" ]] || is_managed server "$conf" || die "$conf 已存在且不属于 wg-pair，拒绝覆盖。"
 
     step '初始化 endpoint'
-    [[ -n "$name" ]] || name="$(sanitize_name "$(hostname -s 2>/dev/null || hostname)")"
+    [[ -n "$name" ]] || name="$(sanitize_name "$(host_name)")"
     if [[ -n "$subnet" ]]; then
         subnet_in_use "$subnet" && die "网段 $subnet 与本机现有路由冲突。"
     else
@@ -763,7 +901,7 @@ cmd_join() {
     install_deps
     register_self
     write_helper
-    [[ -n "$name" ]] || name="$(sanitize_name "$(hostname -s 2>/dev/null || hostname)")"
+    [[ -n "$name" ]] || name="$(sanitize_name "$(host_name)")"
 
     # Re-joining the same endpoint reuses the key, so the endpoint keeps the same address.
     local existing='' f priv pub out k v

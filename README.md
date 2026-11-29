@@ -49,14 +49,17 @@
 
 ### 第 1 步：在落地节点上执行
 
-用 SSH 登录落地节点，复制粘贴下面两行：
+用 SSH 登录落地节点。如果登录的不是 root 用户，先执行 `sudo -i` 切换到 root。
+
+然后复制粘贴下面三行：
 
 ```bash
+command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl ca-certificates) || dnf install -y -q curl || yum install -y -q curl
 curl -fsSL https://raw.githubusercontent.com/tappo-dev/wg-pair/main/install.sh -o install.sh
-sudo bash install.sh server
+bash install.sh server
 ```
 
-> 如果已经是 root 用户，或者系统里没有 `sudo`，把第二行换成 `bash install.sh server`。
+> 第一行会在系统没有 curl 时自动装上（精简版系统常见），已经有 curl 时什么也不做。脚本需要的其他组件（WireGuard、Python 等）由第三行自动安装。
 
 等待一两分钟，安装完成后屏幕上会出现类似这样的内容：
 
@@ -209,6 +212,33 @@ wg-pair set --wg-port 51830           # 改 WireGuard 隧道端口
 有可能。WireGuard 的流量特征比较明显，部分网络运营商、企业或学校网络、公共 Wi-Fi 会限速、干扰甚至直接屏蔽 WireGuard 或 UDP 流量。
 
 wg-pair 不做任何流量混淆或伪装。它的用途是快速打通服务器之间的隧道，适合机房、云厂商之间网络正常的场景。如果你的线路有这类限制，wg-pair 可能不适合。
+</details>
+
+<details>
+<summary><b>提示 “curl: command not found” 或 “sudo: command not found”</b></summary>
+
+精简版系统（部分云厂商的 “lite / minimal” 模板、容器镜像）默认不带 curl 和 sudo。
+
+- 没有 curl：照 [第 1 步](#第-1-步在落地节点上执行) 完整复制三行，第一行会自动装好 curl。
+- 没有 sudo：直接用 root 登录执行即可，命令里不需要 sudo。
+
+其余依赖（WireGuard、Python、iproute2、证书等）都由脚本自动安装。应用节点执行的配对命令只用 bash，不需要 curl。
+</details>
+
+<details>
+<summary><b>安装卡在“更新软件源”，或提示“无法访问系统软件源”</b></summary>
+
+服务器连不上系统软件源（apt 的下载地址）。脚本会先逐个检查软件源，连不上时直接列出是哪一个，不会一直卡着。
+
+最常见的情况是：**HTTPS 能访问，但 HTTP（80 端口）被拦截**，而 Ubuntu / Debian 默认用的是 `http://` 软件源。这时脚本会提示你换成 HTTPS，执行下面这条后重新运行即可：
+
+```bash
+sed -i 's#http://#https://#g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
+```
+
+如果连 HTTPS 也不通，请检查服务器的网络、DNS 和防火墙，或者把软件源换成服务器能访问的镜像。
+
+另外，新开的云服务器开机后常会自动跑系统更新，占着 apt。脚本会等它结束（最多 10 分钟），并提示正在等待。
 </details>
 
 <details>
