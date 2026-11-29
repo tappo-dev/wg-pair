@@ -15,3 +15,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo bash tests/e2e/run.sh
+      - if: failure()
+        run: sudo dmesg | grep -iE 'apparmor|denied|audit' | tail -40 || true
